@@ -242,6 +242,7 @@ private:
     void loadManifest();
     void loadManifestFromFile(const std::string &path);
     static bool writeManifestFile(const std::string &path, const std::vector<MtlPsoManifestRecord> &records);
+    bool serializeBinaryArchiveLocked();
     MTLRenderPipelineDescriptor *buildRenderPipelineDescriptor(
         const MtlRenderPipelineKey &key,
         const MtlParsedShader &vs,
@@ -274,15 +275,17 @@ private:
 
     id<MTLBinaryArchive> binaryArchive_ = nil;
     std::string archivePath_;
+    std::string archiveSentinelPath_;
     std::mutex archiveMu_;
     std::mutex pendingArchiveMu_;
     std::vector<MTLRenderPipelineDescriptor *> pendingArchiveDescs_;
     std::atomic<uint32_t> pendingArchiveCount_{0};
+    std::atomic<uint32_t> activePsoCompiles_{0};
     dispatch_queue_t archiveFlushQueue_ = nullptr;
     std::atomic<bool> archiveFlushPending_{false};
     std::atomic<uint64_t> lastArchiveAddMs_{0};
-    uint32_t archiveAddedCount_ = 0;
-    uint32_t archiveFlushedCount_ = 0;
+    std::atomic<uint32_t> archiveAddedCount_{0};
+    std::atomic<uint32_t> archiveFlushedCount_{0};
 
     std::string manifestPath_;
     std::mutex manifestMu_;

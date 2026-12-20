@@ -5,10 +5,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <fstream>
 #include <libgen.h>
 #include <mach-o/dyld.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 extern "C" void host_stall_hook(int begin) __attribute__((weak));
 
@@ -138,6 +140,7 @@ MtlPipelineCache::MtlPipelineCache(id<MTLDevice> device) : device_(device) {
     mkdir(dir.c_str(), 0755);
     std::string suffix = pipelineCacheModeSuffix();
     archivePath_ = dir + "/pipelines_v11" + suffix + ".metallib";
+    archiveSentinelPath_ = archivePath_ + ".serializing";
     manifestPath_ = dir + "/pso_manifest_v10" + suffix + ".bin";
     if (const char *ae = getenv("ME_PC_MAX_ANISO")) {
         long v = std::strtol(ae, nullptr, 10);
@@ -148,7 +151,23 @@ MtlPipelineCache::MtlPipelineCache(id<MTLDevice> device) : device_(device) {
     archiveFlushQueue_ = dispatch_queue_create("com.runnermetal.archiveflush", flushAttr);
 
     const char *baEnv = getenv("ME_PC_BINARY_ARCHIVE");
-    if (!(baEnv && *baEnv == '0')) {
+    const bool forceEnableArchive = (baEnv && *baEnv == '1');
+    bool allowBinaryArchive = !(baEnv && *baEnv == '0');
+    if (allowBinaryArchive && !archiveSentinelPath_.empty()) {
+        struct stat sentinelSt = {};
+        if (stat(archiveSentinelPath_.c_str(), &sentinelSt) == 0) {
+            if (forceEnableArchive) {
+                std::remove(archiveSentinelPath_.c_str());
+            } else {
+                fprintf(stderr,
+                        "RunnerMetal: detected previous MTLBinaryArchive serialization crash; "
+                        "disabling binary archive (set ME_PC_BINARY_ARCHIVE=1 to re-enable)\n");
+                std::remove(archivePath_.c_str());
+                allowBinaryArchive = false;
+            }
+        }
+    }
+    if (allowBinaryArchive) {
         MTLBinaryArchiveDescriptor *ad = [[MTLBinaryArchiveDescriptor alloc] init];
         struct stat st = {};
         if (stat(archivePath_.c_str(), &st) == 0 && st.st_size > 0) {
@@ -165,6 +184,35 @@ MtlPipelineCache::MtlPipelineCache(id<MTLDevice> device) : device_(device) {
 
     loadManifest();
     initFallbacksAndHelpers();
+}
+
+bool MtlPipelineCache::serializeBinaryArchiveLocked() {
+    if (!binaryArchive_ || archivePath_.empty()) return false;
+
+    if (!archiveSentinelPath_.empty()) {
+        int sfd = ::open(archiveSentinelPath_.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (sfd >= 0) {
+            (void)::fsync(sfd);
+            ::close(sfd);
+        }
+    }
+
+    uint64_t seq = gPsoTmpSeq.fetch_add(1u, std::memory_order_relaxed);
+    std::string tmpPath = archivePath_ + ".tmp." + std::to_string(seq) + ".metallib";
+    NSURL *tmpUrl = [NSURL fileURLWithPath:[NSString stringWithUTF8String:tmpPath.c_str()]];
+    NSError *err = nil;
+    bool ok = [binaryArchive_ serializeToURL:tmpUrl error:&err];
+
+    if (!archiveSentinelPath_.empty()) {
+        std::remove(archiveSentinelPath_.c_str());
+    }
+
+    if (ok) {
+        std::rename(tmpPath.c_str(), archivePath_.c_str());
+    } else {
+        std::remove(tmpPath.c_str());
+    }
+    return ok;
 }
 
 MtlPipelineCache::~MtlPipelineCache() {
@@ -185,19 +233,14 @@ MtlPipelineCache::~MtlPipelineCache() {
         for (MTLRenderPipelineDescriptor *d : remDescs) {
             NSError *aerr = nil;
             if ([binaryArchive_ addRenderPipelineFunctionsWithDescriptor:d error:&aerr]) {
-                archiveAddedCount_++;
+                archiveAddedCount_.fetch_add(1u, std::memory_order_relaxed);
             }
         }
-        if (archiveAddedCount_ > archiveFlushedCount_ && !archivePath_.empty()) {
-            uint64_t seq = gPsoTmpSeq.fetch_add(1u, std::memory_order_relaxed);
-            std::string tmpPath = archivePath_ + ".tmp." + std::to_string(seq) + ".metallib";
-            NSURL *tmpUrl = [NSURL fileURLWithPath:[NSString stringWithUTF8String:tmpPath.c_str()]];
-            NSError *err = nil;
-            if ([binaryArchive_ serializeToURL:tmpUrl error:&err]) {
-                std::rename(tmpPath.c_str(), archivePath_.c_str());
-                archiveFlushedCount_ = archiveAddedCount_;
-            } else {
-                std::remove(tmpPath.c_str());
+        uint32_t added = archiveAddedCount_.load(std::memory_order_relaxed);
+        uint32_t flushed = archiveFlushedCount_.load(std::memory_order_relaxed);
+        if (added > flushed && !archivePath_.empty()) {
+            if (serializeBinaryArchiveLocked()) {
+                archiveFlushedCount_.store(added, std::memory_order_relaxed);
             }
         }
     }
@@ -676,14 +719,21 @@ id<MTLRenderPipelineState> MtlPipelineCache::getOrCreateRenderPipeline(
     if (!pso) {
         desc.binaryArchives = nil;
         {
-            struct PsoStallGuard {
+            struct PsoCompileGuard {
+                std::atomic<uint32_t> &cnt;
                 bool armed = (host_stall_hook != nullptr);
-                PsoStallGuard() { if (armed) host_stall_hook(1); }
-                ~PsoStallGuard() { if (armed) host_stall_hook(0); }
-            } psoStallGuard;
+                explicit PsoCompileGuard(std::atomic<uint32_t> &c) : cnt(c) {
+                    cnt.fetch_add(1u, std::memory_order_acq_rel);
+                    if (armed) host_stall_hook(1);
+                }
+                ~PsoCompileGuard() {
+                    if (armed) host_stall_hook(0);
+                    cnt.fetch_sub(1u, std::memory_order_acq_rel);
+                }
+            } psoCompileGuard(activePsoCompiles_);
             pso = [device_ newRenderPipelineStateWithDescriptor:desc error:&err];
         }
-        if (pso && binaryArchive_) {
+        if (pso && binaryArchive_ && desc.fragmentFunction != nil) {
             MTLRenderPipelineDescriptor *descCopy = [desc copy];
             descCopy.binaryArchives = nil;
             if (descCopy) {
@@ -752,8 +802,19 @@ bool MtlPipelineCache::warmRenderPipeline(
     }
     if (!pso) {
         desc.binaryArchives = nil;
-        pso = [device_ newRenderPipelineStateWithDescriptor:desc error:&err];
-        if (pso && binaryArchive_) {
+        {
+            struct WarmCompileGuard {
+                std::atomic<uint32_t> &cnt;
+                explicit WarmCompileGuard(std::atomic<uint32_t> &c) : cnt(c) {
+                    cnt.fetch_add(1u, std::memory_order_acq_rel);
+                }
+                ~WarmCompileGuard() {
+                    cnt.fetch_sub(1u, std::memory_order_acq_rel);
+                }
+            } warmCompileGuard(activePsoCompiles_);
+            pso = [device_ newRenderPipelineStateWithDescriptor:desc error:&err];
+        }
+        if (pso && binaryArchive_ && desc.fragmentFunction != nil) {
             MTLRenderPipelineDescriptor *descCopy = [desc copy];
             descCopy.binaryArchives = nil;
             if (descCopy) {
@@ -777,48 +838,51 @@ void MtlPipelineCache::maybeFlushArchive() {
     if (!archiveFlushQueue_) return;
     uint32_t pendingDescs = pendingArchiveCount_.load(std::memory_order_relaxed);
     bool dirtyManifest = manifestDirty_.load(std::memory_order_relaxed);
-    uint32_t pendingArchive = (binaryArchive_ && !archivePath_.empty())
-        ? (archiveAddedCount_ - archiveFlushedCount_) : 0u;
+    uint32_t added = archiveAddedCount_.load(std::memory_order_relaxed);
+    uint32_t flushed = archiveFlushedCount_.load(std::memory_order_relaxed);
+    uint32_t pendingArchive = (binaryArchive_ && !archivePath_.empty() && added > flushed)
+        ? (added - flushed) : 0u;
     if (pendingDescs == 0u && pendingArchive == 0u && !dirtyManifest) return;
 
     uint64_t nowMs = uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count());
-    bool trigger = false;
-    if (pendingDescs >= 64u) trigger = true;
-    else if (pendingDescs > 0u && nowMs >= lastArchiveAddMs_.load(std::memory_order_relaxed) + 1500ull) trigger = true;
-    else if (pendingArchive >= 128u || (pendingArchive > 0u && nowMs >= lastArchiveAddMs_.load(std::memory_order_relaxed) + 5000ull)) trigger = true;
-    else if (dirtyManifest && nowMs >= lastManifestUpdateMs_.load(std::memory_order_relaxed) + 2000ull) trigger = true;
-    if (!trigger) return;
+    uint64_t lastAdd = lastArchiveAddMs_.load(std::memory_order_relaxed);
+    bool compilesIdle = (activePsoCompiles_.load(std::memory_order_acquire) == 0u);
+    bool quietForSerialize = compilesIdle && (nowMs >= lastAdd + 5000ull);
+    bool wantAddDescs = (pendingDescs >= 64u) || (pendingDescs > 0u && compilesIdle && nowMs >= lastAdd + 2000ull);
+    bool wantSerialize = (pendingArchive > 0u && quietForSerialize);
+    bool wantManifest = (dirtyManifest && nowMs >= lastManifestUpdateMs_.load(std::memory_order_relaxed) + 2000ull);
+    if (!wantAddDescs && !wantSerialize && !wantManifest) return;
 
     if (archiveFlushPending_.exchange(true, std::memory_order_acq_rel)) return;
 
     dispatch_async(archiveFlushQueue_, ^{
         @autoreleasepool {
             std::vector<MTLRenderPipelineDescriptor *> localDescs;
-            {
+            if (wantAddDescs || wantSerialize) {
                 std::lock_guard<std::mutex> plk(pendingArchiveMu_);
                 localDescs.swap(pendingArchiveDescs_);
                 pendingArchiveCount_.store(0u, std::memory_order_relaxed);
             }
 
-            if (binaryArchive_ && (!localDescs.empty() || archiveAddedCount_ > archiveFlushedCount_)) {
+            if (binaryArchive_ && (!localDescs.empty() || wantSerialize)) {
                 std::lock_guard<std::mutex> alk(archiveMu_);
                 for (MTLRenderPipelineDescriptor *d : localDescs) {
                     NSError *aerr = nil;
                     if ([binaryArchive_ addRenderPipelineFunctionsWithDescriptor:d error:&aerr]) {
-                        archiveAddedCount_++;
+                        archiveAddedCount_.fetch_add(1u, std::memory_order_relaxed);
                     }
                 }
-                if (!archivePath_.empty() && archiveAddedCount_ > archiveFlushedCount_) {
-                    archiveFlushedCount_ = archiveAddedCount_;
-                    uint64_t seq = gPsoTmpSeq.fetch_add(1u, std::memory_order_relaxed);
-                    std::string tmpPath = archivePath_ + ".tmp." + std::to_string(seq) + ".metallib";
-                    NSURL *tmpUrl = [NSURL fileURLWithPath:[NSString stringWithUTF8String:tmpPath.c_str()]];
-                    NSError *err = nil;
-                    if ([binaryArchive_ serializeToURL:tmpUrl error:&err]) {
-                        std::rename(tmpPath.c_str(), archivePath_.c_str());
-                    } else {
-                        std::remove(tmpPath.c_str());
+                uint32_t curAdded = archiveAddedCount_.load(std::memory_order_relaxed);
+                uint32_t curFlushed = archiveFlushedCount_.load(std::memory_order_relaxed);
+                uint64_t curMs = uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count());
+                /* Defer serializeToURL: until PSO compilation is idle to avoid Metal AIR-NT races. */
+                if (!archivePath_.empty() && curAdded > curFlushed &&
+                    activePsoCompiles_.load(std::memory_order_acquire) == 0u &&
+                    curMs >= lastArchiveAddMs_.load(std::memory_order_relaxed) + 5000ull) {
+                    if (serializeBinaryArchiveLocked()) {
+                        archiveFlushedCount_.store(curAdded, std::memory_order_relaxed);
                     }
                 }
             }
