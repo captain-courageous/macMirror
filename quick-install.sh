@@ -118,7 +118,9 @@ watch_bytes() {
 	local i=0 rc=0 cur=0
 	printf '\033[?25l'
 	while kill -0 "$pid" 2>/dev/null; do
-		cur=$("$@" 2>/dev/null || echo 0)
+		if [ $((i % 5)) -eq 0 ]; then
+			cur=$("$@" 2>/dev/null || echo 0)
+		fi
 		draw_bar "${CYAN}${SPIN[$((i % 10))]}${RESET}" "$label" "$cur" "$total"
 		i=$((i + 1))
 		sleep 0.2
@@ -183,14 +185,14 @@ draw_pct_bar() {
 		"$glyph" "$label" "$C1" "$bar" "$RESET" "$pct" "${suffix:+  ${DIM}${suffix}${RESET}}"
 }
 
-format_elapsed() {
-	local sec=${1:-0}
+format_elapsed_into() {
+	local __outvar=$1 sec=${2:-0}
 	if [ "$sec" -ge 3600 ]; then
-		printf '%dh%02dm%02ds' "$((sec / 3600))" "$(((sec % 3600) / 60))" "$((sec % 60))"
+		printf -v "$__outvar" '%dh%02dm%02ds' "$((sec / 3600))" "$(((sec % 3600) / 60))" "$((sec % 60))"
 	elif [ "$sec" -ge 60 ]; then
-		printf '%dm%02ds' "$((sec / 60))" "$((sec % 60))"
+		printf -v "$__outvar" '%dm%02ds' "$((sec / 60))" "$((sec % 60))"
 	else
-		printf '%ds' "$sec"
+		printf -v "$__outvar" '%ds' "$sec"
 	fi
 }
 
@@ -202,16 +204,16 @@ watch_build_progress() {
 		"$@"
 		return
 	fi
-	local i=0 rc=0 pid log cur=0 total=0 phase="" detail="" start_ts elapsed elapsed_str suffix
-	start_ts="$(date +%s)"
+	local i=0 rc=0 pid log cur=0 total=0 phase="" detail="" start_ts elapsed elapsed_str="" suffix
+	start_ts=$SECONDS
 	log="$(mktemp "${TMPDIR:-/tmp}/macmirror-build.XXXXXX")"
 	: > "$pfile"
 	"$@" >"$log" 2>&1 &
 	pid=$!
 	printf '\033[?25l'
 	while kill -0 "$pid" 2>/dev/null; do
-		elapsed=$(( $(date +%s) - start_ts ))
-		elapsed_str="$(format_elapsed "$elapsed")"
+		elapsed=$((SECONDS - start_ts))
+		format_elapsed_into elapsed_str "$elapsed"
 		cur=0; total=0; phase=""; detail=""
 		if read -r cur total phase detail < "$pfile" 2>/dev/null && [ -n "${total:-}" ] && [ "$total" -gt 0 ] 2>/dev/null; then
 			suffix="${detail:+${detail//|/ · } · }$elapsed_str"
@@ -223,8 +225,8 @@ watch_build_progress() {
 		sleep 0.15
 	done
 	wait "$pid" || rc=$?
-	elapsed=$(( $(date +%s) - start_ts ))
-	elapsed_str="$(format_elapsed "$elapsed")"
+	elapsed=$((SECONDS - start_ts))
+	format_elapsed_into elapsed_str "$elapsed"
 	printf '\033[?25h'
 	if [ "$rc" -eq 0 ]; then
 		draw_pct_bar "${GREEN}✔${RESET}" "$label" 100 100 "$elapsed_str"
@@ -266,33 +268,67 @@ EOF
 # Case-insensitive lookup & Mirror's Edge installation validation.
 # ---------------------------------------------------------------------------
 find_ci_dir() {
-	local parent=$1 target_lower=$2 entry base lower
+	local parent=$1 target_lower=$2 entry base was_nocase=0
 	[ -d "$parent" ] || return 1
+	shopt -q nocasematch && was_nocase=1
+	shopt -s nocasematch
 	for entry in "$parent"/*; do
 		[ -d "$entry" ] || continue
-		base="$(basename "$entry")"
-		lower="$(printf '%s' "$base" | tr '[:upper:]' '[:lower:]')"
-		if [ "$lower" = "$target_lower" ]; then
+		base="${entry##*/}"
+		if [[ "$base" == "$target_lower" ]]; then
+			[ "$was_nocase" -eq 0 ] && shopt -u nocasematch
 			printf '%s\n' "$entry"
 			return 0
 		fi
 	done
+	[ "$was_nocase" -eq 0 ] && shopt -u nocasematch
 	return 1
 }
 
 find_ci_file() {
-	local parent=$1 target_lower=$2 entry base lower
+	local parent=$1 target_lower=$2 entry base was_nocase=0
 	[ -d "$parent" ] || return 1
+	shopt -q nocasematch && was_nocase=1
+	shopt -s nocasematch
 	for entry in "$parent"/*; do
 		[ -f "$entry" ] || continue
-		base="$(basename "$entry")"
-		lower="$(printf '%s' "$base" | tr '[:upper:]' '[:lower:]')"
-		if [ "$lower" = "$target_lower" ]; then
+		base="${entry##*/}"
+		if [[ "$base" == "$target_lower" ]]; then
+			[ "$was_nocase" -eq 0 ] && shopt -u nocasematch
 			printf '%s\n' "$entry"
 			return 0
 		fi
 	done
+	[ "$was_nocase" -eq 0 ] && shopt -u nocasematch
 	return 1
+}
+
+ensure_physx_dlls() {
+	local bin=$1 mode=${2:-copy} bak plocal pload
+	[ -d "$bin" ] || return 0
+	if ! find_ci_file "$bin" "physxcore.dll" >/dev/null 2>&1; then
+		bak="$(find_ci_file "$bin" "physxcore.bak" || true)"
+		if [ -n "$bak" ]; then
+			if [ "$mode" = "symlink" ]; then
+				ln -sfn "$bak" "$bin/PhysXCore.dll"
+			else
+				cp -c "$bak" "$bin/PhysXCore.dll" 2>/dev/null || cp "$bak" "$bin/PhysXCore.dll" || true
+			fi
+		fi
+	fi
+	if ! find_ci_file "$bin" "physxloader.dll" >/dev/null 2>&1; then
+		plocal="$(find_ci_dir "$bin" "physxlocal" || true)"
+		if [ -n "$plocal" ]; then
+			pload="$(find_ci_file "$plocal" "physxloader.dll" || true)"
+			if [ -n "$pload" ]; then
+				if [ "$mode" = "symlink" ]; then
+					ln -sfn "$pload" "$bin/PhysXLoader.dll"
+				else
+					cp -c "$pload" "$bin/PhysXLoader.dll" 2>/dev/null || cp "$pload" "$bin/PhysXLoader.dll" || true
+				fi
+			fi
+		fi
+	fi
 }
 
 validate_game_dir() {
@@ -25417,30 +25453,15 @@ extract_gog_installer() {
 	mkdir -p "$GOG_EXTRACT_DIR"
 
 	normalize_gog_extracted() {
-		local root=$1 dir bin bak local_dir pload
+		local root=$1 dir bin
 		for dir in "$root" "$root/app" "$root/Mirror's Edge" "$root/Mirrors Edge" "$root/app/Mirror's Edge"; do
 			[ -d "$dir" ] || continue
 			bin="$(find_ci_dir "$dir" "binaries" || true)"
-			[ -n "$bin" ] || continue
-			if ! find_ci_file "$bin" "physxcore.dll" >/dev/null 2>&1; then
-				bak="$(find_ci_file "$bin" "physxcore.bak" || true)"
-				if [ -n "$bak" ]; then
-					cp -c "$bak" "$bin/PhysXCore.dll" 2>/dev/null || cp "$bak" "$bin/PhysXCore.dll" || true
-				fi
-			fi
-			if ! find_ci_file "$bin" "physxloader.dll" >/dev/null 2>&1; then
-				local_dir="$(find_ci_dir "$bin" "physxlocal" || true)"
-				if [ -n "$local_dir" ]; then
-					pload="$(find_ci_file "$local_dir" "physxloader.dll" || true)"
-					if [ -n "$pload" ]; then
-						cp -c "$pload" "$bin/PhysXLoader.dll" 2>/dev/null || cp "$pload" "$bin/PhysXLoader.dll" || true
-					fi
-				fi
-			fi
+			[ -n "$bin" ] && ensure_physx_dlls "$bin"
 		done
 	}
 
-	gog_list_bytes() {
+	gog_inspect_lang() {
 		local lang=$1
 		local -a cmd=("$INNO_BIN" -l)
 		[ "$lang" = "all" ] || cmd+=(--language="$lang")
@@ -25449,16 +25470,19 @@ extract_gog_installer() {
 import re, sys
 u = {"B": 1, "KiB": 1024, "MiB": 1024**2, "GiB": 1024**3}
 tot = 0
+has_exe = 0
 for line in sys.stdin:
+    if "mirrorsedge.exe" in line.lower():
+        has_exe = 1
     m = re.search(r"\(([0-9]+(?:\.[0-9]+)?)\s+(B|KiB|MiB|GiB)\)", line)
     if m:
         tot += int(float(m.group(1)) * u[m.group(2)])
-print(tot)
-' 2>/dev/null || echo 0
+print(has_exe, tot)
+' 2>/dev/null || echo "0 0"
 	}
 
 	run_gog_with_bar() {
-		local lang=$1 label=$2 total_b=0 rc=0 log
+		local lang=$1 label=$2 total_b=${3:-0} rc=0 log
 		local -a cmd=("$INNO_BIN" -e -s)
 		[ "$lang" = "all" ] || cmd+=(--language="$lang")
 		cmd+=(-d "$GOG_EXTRACT_DIR" "$exe")
@@ -25467,7 +25491,6 @@ print(tot)
 			"${cmd[@]}" || return 1
 			return 0
 		fi
-		total_b="$(gog_list_bytes "$lang")"
 		log="$(mktemp "${TMPDIR:-/tmp}/macmirror-inno.XXXXXX")"
 		"${cmd[@]}" >"$log" 2>&1 &
 		if ! watch_bytes $! "$label" "${total_b:-0}" du_bytes "$GOG_EXTRACT_DIR"; then
@@ -25478,23 +25501,29 @@ print(tot)
 		return "$rc"
 	}
 
-	if [ "$GOG_LANG" != "all" ]; then
-		run_gog_with_bar "$GOG_LANG" "Extracting game files" \
+	local eff_lang="$GOG_LANG" has_exe=0 total_b=0
+	if [ "$eff_lang" != "all" ]; then
+		read -r has_exe total_b <<< "$(gog_inspect_lang "$eff_lang")"
+		if [ "${has_exe:-0}" -eq 0 ] || [ "${total_b:-0}" -le 0 ]; then
+			eff_lang="all"
+			read -r has_exe total_b <<< "$(gog_inspect_lang "all")"
+		fi
+	elif [ "$FANCY" = yes ]; then
+		read -r has_exe total_b <<< "$(gog_inspect_lang "all")"
+	fi
+
+	run_gog_with_bar "$eff_lang" "Extracting game files" "${total_b:-0}" \
+		|| die "failed to extract GOG installer: $(basename "$exe")"
+	normalize_gog_extracted "$GOG_EXTRACT_DIR"
+	ASSET_SRC="$(resolve_game_dir "$GOG_EXTRACT_DIR" || true)"
+	if [ -z "$ASSET_SRC" ] && [ "$eff_lang" != "all" ]; then
+		rm -rf "$GOG_EXTRACT_DIR" && mkdir -p "$GOG_EXTRACT_DIR"
+		read -r has_exe total_b <<< "$(gog_inspect_lang "all")"
+		run_gog_with_bar "all" "Extracting game files" "${total_b:-0}" \
 			|| die "failed to extract GOG installer: $(basename "$exe")"
 		normalize_gog_extracted "$GOG_EXTRACT_DIR"
 		ASSET_SRC="$(resolve_game_dir "$GOG_EXTRACT_DIR" || true)"
-		if [ -z "$ASSET_SRC" ]; then
-			rm -rf "$GOG_EXTRACT_DIR" && mkdir -p "$GOG_EXTRACT_DIR"
-			run_gog_with_bar "all" "Extracting game files" \
-				|| die "failed to extract GOG installer: $(basename "$exe")"
-			normalize_gog_extracted "$GOG_EXTRACT_DIR"
-		fi
-	else
-		run_gog_with_bar "all" "Extracting game files" \
-			|| die "failed to extract GOG installer: $(basename "$exe")"
-		normalize_gog_extracted "$GOG_EXTRACT_DIR"
 	fi
-	ASSET_SRC="$(resolve_game_dir "$GOG_EXTRACT_DIR" || true)"
 	[ -n "$ASSET_SRC" ] || die "complete Mirror's Edge files not found inside: $(basename "$exe")" \
 		"Make sure all setup_mirrors_edge_*.bin parts are in the same folder as $(basename "$exe")."
 	ok "Extracted game files from $(basename "$exe")"
@@ -25524,7 +25553,8 @@ check_exe_drm_free() {
 	DRM_DETECT_REASON=""
 	DRM_DETECT_REASON="$(python3 - "$exe" <<'PY' 2>/dev/null || true
 import struct, sys
-data = open(sys.argv[1], "rb").read()
+with open(sys.argv[1], "rb") as fp:
+    data = fp.read(65536)
 if len(data) < 0x100 or data[:2] != b"MZ":
     sys.exit(0)
 lfanew = struct.unpack_from("<I", data, 0x3C)[0]
@@ -25563,15 +25593,15 @@ ASSET_SRC=""
 DRM_DETECT_REASON=""
 DRM_SKIPPED_DIR=""
 DRM_SKIPPED_REASON=""
-collect_install_candidates
+DRM_CHECKED=no
 
 APP_SEARCH_LIST=(
 	"/Applications/$APP_NAME.app"
 	"$HOME/Applications/$APP_NAME.app"
 	"$DL/$APP_NAME.app"
 )
-if [ -n "${MACMIRROR_DEST_DIR:-}" ]; then
-	APP_SEARCH_LIST=("${MACMIRROR_DEST_DIR%/}/$APP_NAME.app" "${APP_SEARCH_LIST[@]}")
+if [ -n "${DEST_DIR:-}" ] && [ "${DEST_DIR%/}" != "${DL%/}" ]; then
+	APP_SEARCH_LIST=("${DEST_DIR%/}/$APP_NAME.app" "${APP_SEARCH_LIST[@]}")
 fi
 for app in "${APP_SEARCH_LIST[@]}"; do
 	if validate_game_dir "$app/Contents/Resources/GameData"; then
@@ -25603,9 +25633,11 @@ if [ -n "$GAME_ARG" ]; then
 				"Steam's encrypted MirrorsEdge.exe exits with 'Application load error E:0000065559' outside Steam." \
 				"Use the DRM-free GOG offline installer (setup_mirrors_edge_*.exe + .bin parts) or a DRM-free PC copy."
 		fi
+		DRM_CHECKED=yes
 		ok "Using game files from $ASSET_SRC"
 	fi
 elif [ -z "$ASSET_SRC" ]; then
+	collect_install_candidates
 	for cand in "${CAND_DIRS[@]}"; do
 		if ASSET_SRC="$(resolve_game_dir "$cand")"; then
 			if ! check_exe_drm_free "$ASSET_SRC"; then
@@ -25614,14 +25646,20 @@ elif [ -z "$ASSET_SRC" ]; then
 				ASSET_SRC=""
 				continue
 			fi
+			DRM_CHECKED=yes
 			ok "Using game files from $ASSET_SRC"
 			break
 		fi
 		ASSET_SRC=""
 	done
 
+	SEARCH_ROOTS=("${PWD%/}")
+	for _sr in "${DL%/}" "${HOME%/}/Desktop" "${HOME%/}/Games"; do
+		[ "$_sr" != "${PWD%/}" ] && SEARCH_ROOTS+=("$_sr")
+	done
+
 	if [ -z "$ASSET_SRC" ]; then
-		for search_root in "$PWD" "$DL" "$HOME/Desktop" "$HOME/Games"; do
+		for search_root in "${SEARCH_ROOTS[@]}"; do
 			[ -d "$search_root" ] || continue
 			for cand in "$search_root"/*; do
 				[ -d "$cand" ] || continue
@@ -25635,6 +25673,7 @@ elif [ -z "$ASSET_SRC" ]; then
 						ASSET_SRC=""
 						continue
 					fi
+					DRM_CHECKED=yes
 					ok "Using game files from $ASSET_SRC"
 					break 2
 				fi
@@ -25645,7 +25684,7 @@ elif [ -z "$ASSET_SRC" ]; then
 
 	if [ -z "$ASSET_SRC" ]; then
 		GOG_EXE=""
-		for search_root in "$PWD" "$DL" "$HOME/Desktop" "$HOME/Games"; do
+		for search_root in "${SEARCH_ROOTS[@]}"; do
 			[ -d "$search_root" ] || continue
 			for cand in "$search_root"/*.exe "$search_root"/*.EXE; do
 				[ -f "$cand" ] || continue
@@ -25674,7 +25713,7 @@ elif [ -z "$ASSET_SRC" ]; then
 			"  curl -fsSL https://raw.githubusercontent.com/$REPO/$BRANCH/quick-install.sh | bash -s -- --game ~/path/to/\"Mirror's Edge\""
 	fi
 fi
-if [ -n "$ASSET_SRC" ] && ! check_exe_drm_free "$ASSET_SRC"; then
+if [ -n "$ASSET_SRC" ] && [ "$DRM_CHECKED" != yes ] && ! check_exe_drm_free "$ASSET_SRC"; then
 	die "DRM-protected Mirror's Edge executable is not supported" \
 		"$DRM_DETECT_REASON in: $ASSET_SRC" \
 		"Use the DRM-free GOG offline installer (setup_mirrors_edge_*.exe + .bin parts) or a DRM-free PC copy."
@@ -25699,13 +25738,13 @@ if [ -n "$LOCAL_SRC" ]; then
 			[ -d "$LOCAL_SRC/$d" ] || continue
 			mkdir -p "$SRC_WORK/$d"
 			if [ "$d" = "src" ]; then
-				[ -d "$LOCAL_SRC/src/d3d9_metal" ] && cp -R "$LOCAL_SRC/src/d3d9_metal" "$SRC_WORK/src/"
-				[ -d "$LOCAL_SRC/src/host_macos" ] && cp -R "$LOCAL_SRC/src/host_macos" "$SRC_WORK/src/"
+				[ -d "$LOCAL_SRC/src/d3d9_metal" ] && { cp -c -R "$LOCAL_SRC/src/d3d9_metal" "$SRC_WORK/src/" 2>/dev/null || cp -R "$LOCAL_SRC/src/d3d9_metal" "$SRC_WORK/src/"; }
+				[ -d "$LOCAL_SRC/src/host_macos" ] && { cp -c -R "$LOCAL_SRC/src/host_macos" "$SRC_WORK/src/" 2>/dev/null || cp -R "$LOCAL_SRC/src/host_macos" "$SRC_WORK/src/"; }
 				if [ -f "$LOCAL_SRC/src/lifted/lifted_sources.cmake" ]; then
 					cp -c -R "$LOCAL_SRC/src/lifted" "$SRC_WORK/src/lifted" 2>/dev/null || cp -R "$LOCAL_SRC/src/lifted" "$SRC_WORK/src/lifted"
 				fi
 			else
-				cp -R "$LOCAL_SRC/$d"/. "$SRC_WORK/$d/"
+				cp -c -R "$LOCAL_SRC/$d"/. "$SRC_WORK/$d/" 2>/dev/null || cp -R "$LOCAL_SRC/$d"/. "$SRC_WORK/$d/"
 			fi
 		done
 		if [ -d "$LOCAL_SRC/work/pc-deps/rebased" ] && [ -f "$LOCAL_SRC/work/pc-deps/msvcr80.dll" ] && [ -f "$LOCAL_SRC/work/pc-deps/msvcp80.dll" ]; then
@@ -25743,7 +25782,6 @@ command -v python3 >/dev/null 2>&1 \
 		"Run 'xcode-select --install' in Terminal, then re-run this script."
 
 LLVM_LIB_DIR=""
-ensure_llvm_disasm
 
 SDL3_MODE=""
 SDL3_INC=""
@@ -25815,12 +25853,7 @@ if [ ! -d "$SRC_WORK/work/game_data/Binaries" ]; then
 				[ -e "$bf" ] || continue
 				ln -sfn "$bf" "$SRC_WORK/work/game_data/Binaries/$(basename "$bf")"
 			done
-			if ! find_ci_file "$SRC_WORK/work/game_data/Binaries" "physxcore.dll" >/dev/null 2>&1 && [ -n "$bak_tmp" ]; then
-				ln -sfn "$bak_tmp" "$SRC_WORK/work/game_data/Binaries/PhysXCore.dll"
-			fi
-			if ! find_ci_file "$SRC_WORK/work/game_data/Binaries" "physxloader.dll" >/dev/null 2>&1 && [ -n "$pload_tmp" ]; then
-				ln -sfn "$pload_tmp" "$SRC_WORK/work/game_data/Binaries/PhysXLoader.dll"
-			fi
+			ensure_physx_dlls "$SRC_WORK/work/game_data/Binaries" symlink
 		fi
 	fi
 fi
@@ -25883,8 +25916,14 @@ if r80 and p80:
     hash_file("crt:msvcp80.dll", p80)
 else:
     vc_matches = []
+    skip_dirs = {"cookedpc", "movies", "content", "localization", "splash"}
+    base_depth = asset_src.rstrip(os.sep).count(os.sep)
     for root, dirs, files in os.walk(asset_src, followlinks=True):
-        dirs.sort()
+        depth = root.rstrip(os.sep).count(os.sep) - base_depth
+        if depth >= 3:
+            dirs[:] = []
+        else:
+            dirs[:] = sorted(d for d in dirs if d.lower() not in skip_dirs)
         for fn in files:
             low = fn.lower()
             if low.startswith("vcredist_x86") and low.endswith(".exe"):
@@ -25925,6 +25964,7 @@ if [ ! -f "$SRC_WORK/src/lifted/lifted_sources.cmake" ] && [ -n "$LIFTED_CACHE_E
 fi
 
 if [ ! -f "$SRC_WORK/src/lifted/lifted_sources.cmake" ]; then
+	ensure_llvm_disasm
 	warn "First-time build: lifting x86 binaries & compiling ~270 C shards takes ~20-90+ min (cached on updates)."
 	run_task "Lifting x86 executable & PhysX/audio DLLs to ARM64 C" \
 		env ME_PC_LLVM_LIB="$LLVM_LIB_DIR" python3 "$SRC_WORK/tools/setup_lifted.py" ${BUILD_JOBS:+--jobs "$BUILD_JOBS"} \
@@ -25965,10 +26005,17 @@ if [ ! -d "$CACHE_DIR/lifted-objs/dylibs" ] && [ -f "$SRC_WORK/src/lifted/lifted
 	warn "Cold Clang build (${eff_jobs} parallel jobs for ~${ram_gb}GB RAM; override with MACMIRROR_JOBS). Large C shards take time—please wait..."
 fi
 build_direct_clang() {
+	local -a extra_args=()
+	if grep -q -- '--no-sign' "$SRC_WORK/tools/build_macos.py" 2>/dev/null; then
+		extra_args+=(--no-sign)
+	fi
+	if grep -q -- '--host-cache-dir' "$SRC_WORK/tools/build_macos.py" 2>/dev/null; then
+		extra_args+=(--host-cache-dir "$CACHE_DIR/host-objs")
+	fi
 	if [ "$SDL3_MODE" = "framework" ]; then
-		python3 "$SRC_WORK/tools/build_macos.py" --out-dir "$SRC_WORK/build" --sdl-framework-dir "$TOOLS_DIR" --lifted-cache-dir "$CACHE_DIR/lifted-objs" --progress-file "$BUILD_PROGRESS_FILE" ${BUILD_JOBS:+--jobs "$BUILD_JOBS"}
+		python3 "$SRC_WORK/tools/build_macos.py" --out-dir "$SRC_WORK/build" --sdl-framework-dir "$TOOLS_DIR" --lifted-cache-dir "$CACHE_DIR/lifted-objs" --progress-file "$BUILD_PROGRESS_FILE" "${extra_args[@]}" ${BUILD_JOBS:+--jobs "$BUILD_JOBS"}
 	else
-		python3 "$SRC_WORK/tools/build_macos.py" --out-dir "$SRC_WORK/build" --sdl-include "$SDL3_INC" --sdl-lib "$SDL3_DYLIB" --lifted-cache-dir "$CACHE_DIR/lifted-objs" --progress-file "$BUILD_PROGRESS_FILE" ${BUILD_JOBS:+--jobs "$BUILD_JOBS"}
+		python3 "$SRC_WORK/tools/build_macos.py" --out-dir "$SRC_WORK/build" --sdl-include "$SDL3_INC" --sdl-lib "$SDL3_DYLIB" --lifted-cache-dir "$CACHE_DIR/lifted-objs" --progress-file "$BUILD_PROGRESS_FILE" "${extra_args[@]}" ${BUILD_JOBS:+--jobs "$BUILD_JOBS"}
 	fi
 }
 watch_build_progress "Building RunnerMetal" "$BUILD_PROGRESS_FILE" build_direct_clang \
@@ -25997,9 +26044,9 @@ else
 	chmod +w "$APP/Contents/Frameworks/libSDL3.0.dylib"
 	codesign --remove-signature "$APP/Contents/Frameworks/libSDL3.0.dylib" 2>/dev/null || true
 	install_name_tool -id "@rpath/libSDL3.0.dylib" "$APP/Contents/Frameworks/libSDL3.0.dylib" 2>/dev/null || true
-	for ref in "$(otool -L "$APP/Contents/MacOS/RunnerMetal" | awk '/libSDL3/{print $1}')"; do
+	while IFS= read -r ref; do
 		[ -n "$ref" ] && install_name_tool -change "$ref" "@executable_path/../Frameworks/libSDL3.0.dylib" "$APP/Contents/MacOS/RunnerMetal" 2>/dev/null || true
-	done
+	done < <(otool -L "$APP/Contents/MacOS/RunnerMetal" | awk '/libSDL3/{print $1}')
 fi
 
 [ -f "$SRC_WORK/LICENSE.md" ] && cp "$SRC_WORK/LICENSE.md" "$LIC_OUT/LICENSE.md"
@@ -26025,31 +26072,39 @@ bake_game_data() {
 	cp -L "$SRC_WORK/work/pc-deps/msvcr80.dll" "$DEPS_OUT/msvcr80.dll"
 	cp -L "$SRC_WORK/work/pc-deps/msvcp80.dll" "$DEPS_OUT/msvcp80.dll"
 	copy_deref "$SRC_WORK/work/pc-deps/rebased" "$DEPS_OUT/rebased"
-	if ! find_ci_file "$GDATA/Binaries" "physxcore.dll" >/dev/null 2>&1; then
-		bak="$(find_ci_file "$GDATA/Binaries" "physxcore.bak" || true)"
-		if [ -n "$bak" ]; then
-			cp -c "$bak" "$GDATA/Binaries/PhysXCore.dll" 2>/dev/null || cp "$bak" "$GDATA/Binaries/PhysXCore.dll" || true
-		fi
-	fi
-	if ! find_ci_file "$GDATA/Binaries" "physxloader.dll" >/dev/null 2>&1; then
-		plocal="$(find_ci_dir "$GDATA/Binaries" "physxlocal" || true)"
-		if [ -n "$plocal" ]; then
-			pload="$(find_ci_file "$plocal" "physxloader.dll" || true)"
-			if [ -n "$pload" ]; then
-				cp -c "$pload" "$GDATA/Binaries/PhysXLoader.dll" 2>/dev/null || cp "$pload" "$GDATA/Binaries/PhysXLoader.dll" || true
-			fi
-		fi
-	fi
+	ensure_physx_dlls "$GDATA/Binaries"
 }
 
-if [ "$FANCY" = yes ]; then
-	BAKE_TOTAL=$(( $(du_bytes "$SRC_BIN") + $(du_bytes "$SRC_ENG") + $(du_bytes "$SRC_TD") ))
-	bake_game_data &
-	watch_bytes $! "Copying game assets" "$BAKE_TOTAL" du_bytes "$GDATA" \
-		|| die "copying Mirror's Edge assets failed"
-else
-	echo "==> Copying Mirror's Edge assets into bundle..."
-	bake_game_data
+clone_existing_game_data() {
+	cp -c -R -L "$SRC_BIN" "$GDATA/Binaries" 2>/dev/null || return 1
+	cp -c -R -L "$SRC_ENG" "$GDATA/Engine" 2>/dev/null || return 1
+	cp -c -R -L "$SRC_TD" "$GDATA/TdGame" 2>/dev/null || return 1
+	cp -L "$SRC_WORK/work/pc-deps/msvcr80.dll" "$DEPS_OUT/msvcr80.dll"
+	cp -L "$SRC_WORK/work/pc-deps/msvcp80.dll" "$DEPS_OUT/msvcp80.dll"
+	copy_deref "$SRC_WORK/work/pc-deps/rebased" "$DEPS_OUT/rebased"
+	ensure_physx_dlls "$GDATA/Binaries"
+}
+
+FAST_CLONED=no
+if [ -n "$EXISTING_APP" ] && [ -z "$GAME_ARG" ] && [ "$ASSET_SRC" = "$EXISTING_APP/Contents/Resources/GameData" ] \
+	&& [ "$(stat -f%d "$ASSET_SRC" 2>/dev/null || echo a)" = "$(stat -f%d "$GDATA" 2>/dev/null || echo b)" ]; then
+	if run_task "Cloning existing game assets (APFS copy-on-write)" clone_existing_game_data; then
+		FAST_CLONED=yes
+	else
+		rm -rf "$GDATA/Binaries" "$GDATA/Engine" "$GDATA/TdGame"
+	fi
+fi
+
+if [ "$FAST_CLONED" = no ]; then
+	if [ "$FANCY" = yes ]; then
+		BAKE_TOTAL=$(( $(du_bytes "$SRC_BIN") + $(du_bytes "$SRC_ENG") + $(du_bytes "$SRC_TD") ))
+		bake_game_data &
+		watch_bytes $! "Copying game assets" "$BAKE_TOTAL" du_bytes "$GDATA" \
+			|| die "copying Mirror's Edge assets failed"
+	else
+		echo "==> Copying Mirror's Edge assets into bundle..."
+		bake_game_data
+	fi
 fi
 
 extract_pe_icon() {
@@ -26141,6 +26196,11 @@ JXA
 
 install_original_icon() {
 	local out="$APP/Contents/Resources/MirrorsEdge.icns"
+	if [ -z "$GAME_ARG" ] && [ -n "$EXISTING_ICNS" ] && [ -f "$EXISTING_ICNS" ]; then
+		cp "$EXISTING_ICNS" "$out"
+		ok "Preserved existing game icon"
+		return 0
+	fi
 	command -v sips >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1 || {
 		[ -n "$EXISTING_ICNS" ] && [ -f "$EXISTING_ICNS" ] && cp "$EXISTING_ICNS" "$out" && ok "Preserved app icon"
 		return 0
@@ -26172,16 +26232,18 @@ install_original_icon() {
 	shape_macos_icon "$base"
 	rm -rf "$setdir"
 	mkdir -p "$setdir"
-	sips -z 16 16     "$base" --out "$setdir/icon_16x16.png" >/dev/null 2>&1 || return 0
-	sips -z 32 32     "$base" --out "$setdir/icon_16x16@2x.png" >/dev/null 2>&1 || return 0
-	cp                "$setdir/icon_16x16@2x.png" "$setdir/icon_32x32.png"
-	sips -z 64 64     "$base" --out "$setdir/icon_32x32@2x.png" >/dev/null 2>&1 || return 0
-	sips -z 128 128   "$base" --out "$setdir/icon_128x128.png" >/dev/null 2>&1 || return 0
-	sips -z 256 256   "$base" --out "$setdir/icon_128x128@2x.png" >/dev/null 2>&1 || return 0
-	cp                "$setdir/icon_128x128@2x.png" "$setdir/icon_256x256.png"
-	sips -z 512 512   "$base" --out "$setdir/icon_256x256@2x.png" >/dev/null 2>&1 || return 0
-	cp                "$setdir/icon_256x256@2x.png" "$setdir/icon_512x512.png"
+	local p1 p2 p3 p4 p5 p6
+	sips -z 16 16     "$base" --out "$setdir/icon_16x16.png"      >/dev/null 2>&1 & p1=$!
+	sips -z 32 32     "$base" --out "$setdir/icon_16x16@2x.png"   >/dev/null 2>&1 & p2=$!
+	sips -z 64 64     "$base" --out "$setdir/icon_32x32@2x.png"   >/dev/null 2>&1 & p3=$!
+	sips -z 128 128   "$base" --out "$setdir/icon_128x128.png"    >/dev/null 2>&1 & p4=$!
+	sips -z 256 256   "$base" --out "$setdir/icon_128x128@2x.png" >/dev/null 2>&1 & p5=$!
+	sips -z 512 512   "$base" --out "$setdir/icon_256x256@2x.png" >/dev/null 2>&1 & p6=$!
 	sips -z 1024 1024 "$base" --out "$setdir/icon_512x512@2x.png" >/dev/null 2>&1 || return 0
+	wait "$p1" && wait "$p2" && wait "$p3" && wait "$p4" && wait "$p5" && wait "$p6" || return 0
+	cp "$setdir/icon_16x16@2x.png"   "$setdir/icon_32x32.png"
+	cp "$setdir/icon_128x128@2x.png" "$setdir/icon_256x256.png"
+	cp "$setdir/icon_256x256@2x.png" "$setdir/icon_512x512.png"
 	iconutil -c icns "$setdir" -o "$out" >/dev/null 2>&1 && ok "Applied original game icon ($src_label)" || true
 }
 install_original_icon
@@ -26200,16 +26262,22 @@ PY
 shasum -a 256 "$APP/Contents/MacOS/RunnerMetal" | awk '{print $1}' > "$APP/Contents/Resources/version.sha"
 
 sign_bundle() {
-	xattr -cr "$APP" 2>/dev/null || true
+	xattr -d com.apple.quarantine "$APP" 2>/dev/null || true
+	xattr -cr "$APP/Contents/MacOS" "$APP/Contents/Frameworks" "$APP/Contents/Info.plist" 2>/dev/null || true
 	if [ -f "$APP/Contents/Frameworks/libSDL3.0.dylib" ]; then
 		codesign --force --sign - "$APP/Contents/Frameworks/libSDL3.0.dylib" >/dev/null 2>&1 || return 1
 	fi
 	if [ -f "$APP/Contents/Frameworks/libGameLifted.dylib" ]; then
 		codesign --force --sign - "$APP/Contents/Frameworks/libGameLifted.dylib" >/dev/null 2>&1 || return 1
 	fi
-	codesign --force --sign - "$APP/Contents/MacOS/RunnerMetal" >/dev/null 2>&1 || return 1
 	codesign --force --sign - "$APP" >/dev/null 2>&1 || return 1
-	codesign --verify "$APP" >/dev/null 2>&1 || return 1
+	codesign --verify "$APP/Contents/MacOS/RunnerMetal" >/dev/null 2>&1 || return 1
+	if [ -f "$APP/Contents/Frameworks/libGameLifted.dylib" ]; then
+		codesign --verify "$APP/Contents/Frameworks/libGameLifted.dylib" >/dev/null 2>&1 || return 1
+	fi
+	if [ -f "$APP/Contents/Frameworks/libSDL3.0.dylib" ]; then
+		codesign --verify "$APP/Contents/Frameworks/libSDL3.0.dylib" >/dev/null 2>&1 || return 1
+	fi
 }
 run_task "Ad-hoc signing app bundle" sign_bundle || die "codesign failed"
 
@@ -26298,7 +26366,10 @@ APPLESCRIPT
 sync
 hdiutil detach "$DEV" >/dev/null; DEV=""
 rm -f "$DEST_DIR/$APP_NAME.dmg"
-dmg_convert() { hdiutil convert "$TMPDMG" -format UDZO -imagekey zlib-level=9 -o "$DEST_DIR/$APP_NAME.dmg" >/dev/null; }
+dmg_convert() {
+	hdiutil convert "$TMPDMG" -format ULFO -o "$DEST_DIR/$APP_NAME.dmg" >/dev/null 2>&1 \
+		|| hdiutil convert "$TMPDMG" -format UDZO -imagekey zlib-level=1 -o "$DEST_DIR/$APP_NAME.dmg" >/dev/null
+}
 run_task "Compressing disk image" dmg_convert || die "hdiutil convert failed"
 ok "Created $DEST_DIR/$APP_NAME.dmg"
 outro "$DEST_DIR/$APP_NAME.dmg is ready." "Opening it now — drag Mirror's Edge.app into Applications to install."

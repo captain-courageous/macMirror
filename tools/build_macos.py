@@ -28,13 +28,55 @@ def sha256_file(path):
     return h.hexdigest()
 
 
-def lifted_env_hash(clang, rt_dir, lifted_base, physx_defs):
-    h = hashlib.sha256()
+def clang_version_str(clang):
     try:
-        ver = subprocess.check_output([clang, "--version"], text=True).splitlines()[0]
+        return subprocess.check_output([clang, "--version"], text=True).splitlines()[0]
     except Exception:
-        ver = "clang"
-    h.update(ver.encode("utf-8"))
+        return "clang"
+
+
+def hash_headers_in_dirs(dirs):
+    h = hashlib.sha256()
+    abs_root = os.path.abspath(ROOT)
+    for d in dirs:
+        if not d or not os.path.isdir(d):
+            continue
+        abs_d = os.path.abspath(d)
+        rel_base = os.path.relpath(abs_d, abs_root) if abs_d.startswith(abs_root) else os.path.basename(abs_d)
+        h.update(rel_base.encode("utf-8") + b"\0")
+        for root, subdirs, files in os.walk(abs_d):
+            subdirs.sort()
+            for fn in sorted(files):
+                if fn.endswith((".h", ".hpp", ".inc", ".inl")):
+                    p = os.path.join(root, fn)
+                    h.update(os.path.relpath(p, abs_d).encode("utf-8") + b"\0")
+                    with open(p, "rb") as fp:
+                        h.update(fp.read())
+                    h.update(b"\0")
+    return h.hexdigest()[:16]
+
+
+def normalize_flags(flags):
+    out = []
+    abs_root = os.path.abspath(ROOT)
+    prefix = abs_root + os.sep
+    for i, flag in enumerate(flags):
+        if i == 0:
+            out.append(os.path.basename(flag))
+        elif flag == abs_root or flag == ROOT:
+            out.append("<ROOT>")
+        elif flag.startswith(prefix):
+            out.append("<ROOT>" + flag[len(abs_root):])
+        elif flag.startswith(ROOT + os.sep):
+            out.append("<ROOT>" + flag[len(ROOT):])
+        else:
+            out.append(flag)
+    return out
+
+
+def lifted_env_hash(clang_ver, rt_dir, lifted_base, physx_defs):
+    h = hashlib.sha256()
+    h.update(clang_ver.encode("utf-8"))
     h.update(b"\0")
     for flag in lifted_base[1:] + physx_defs:
         norm = "<RT_DIR>" if flag == rt_dir else flag
@@ -81,12 +123,54 @@ def obj_path_for(obj_root, src):
     return os.path.join(obj_root, f"{base}.{h}.o")
 
 
+def _depfile_up_to_date(dfile, obj_mtime):
+    try:
+        with open(dfile, "r", encoding="utf-8", errors="replace") as fp:
+            txt = fp.read()
+    except OSError:
+        return False
+    txt = txt.replace("\\\n", " ")
+    colon = txt.find(":")
+    if colon < 0:
+        return False
+    rest = txt[colon + 1 :]
+    cur = []
+    deps = []
+    i = 0
+    n = len(rest)
+    while i < n:
+        ch = rest[i]
+        if ch == "\\" and i + 1 < n and rest[i + 1] in (" ", "#", "\\", "$"):
+            cur.append(rest[i + 1])
+            i += 2
+            continue
+        if ch.isspace():
+            if cur:
+                deps.append("".join(cur))
+                cur.clear()
+        else:
+            cur.append(ch)
+        i += 1
+    if cur:
+        deps.append("".join(cur))
+    if not deps:
+        return False
+    for dep in deps:
+        try:
+            if os.path.getmtime(dep) > obj_mtime:
+                return False
+        except OSError:
+            return False
+    return True
+
+
 def compile_one(task):
     src, obj, cmd, use_depfile = task
     if use_depfile:
         dfile = obj + ".d"
-        if os.path.exists(obj) and os.path.getmtime(obj) >= os.path.getmtime(src):
-            if os.path.exists(dfile):
+        if os.path.exists(obj) and os.path.exists(dfile):
+            obj_mtime = os.path.getmtime(obj)
+            if obj_mtime >= os.path.getmtime(src) and _depfile_up_to_date(dfile, obj_mtime):
                 return obj
         os.makedirs(os.path.dirname(obj), exist_ok=True)
         subprocess.run(cmd + ["-MMD", "-MF", dfile, "-c", src, "-o", obj], check=True)
@@ -137,9 +221,13 @@ def main():
                     help="Persistent content-addressed object cache for lifted C files")
     ap.add_argument("--no-lifted-cache", action="store_true",
                     help="Disable persistent lifted object cache")
+    ap.add_argument("--host-cache-dir", default="",
+                    help="Persistent content-addressed object cache for host/third_party C/C++/ObjC++ files")
     ap.add_argument("--progress-file", help="Write '<done> <total> <phase> [detail]' progress updates")
     ap.add_argument("--jobs", type=int, default=0,
                     help="Parallel compile jobs (0 = auto via RAM / MACMIRROR_JOBS)")
+    ap.add_argument("--no-sign", action="store_true",
+                    help="Skip ad-hoc codesign (when caller packages and signs the final bundle)")
     args = ap.parse_args()
     auto_jobs, ram_gb, capped_by_ram = default_jobs()
     args_jobs = max(1, args.jobs) if args.jobs > 0 else auto_jobs
@@ -207,17 +295,22 @@ def main():
     cached_dylib = None
     dylib_cache_hit = False
     lifted_bundle_hash = None
+    clang_ver = clang_version_str(clang)
     if use_lifted_cache:
-        env_tag = lifted_env_hash(clang, rt_dir, lifted_base, physx_defs)
+        env_tag = lifted_env_hash(clang_ver, rt_dir, lifted_base, physx_defs)
         cache_root = os.path.abspath(args.lifted_cache_dir)
         lifted_env_dir = os.path.join(cache_root, env_tag)
         bh = hashlib.sha256(env_tag.encode("utf-8"))
-        src_entries = []
-        for src in lifted_sources:
+
+        def _hash_lifted_one(src):
             rel = os.path.relpath(src, lifted_dir)
-            fsha = sha256_file(src)[:16]
+            return (src, rel, sha256_file(src)[:16])
+
+        hash_workers = min(os.cpu_count() or 4, 8)
+        with cf.ThreadPoolExecutor(max_workers=hash_workers) as hpool:
+            src_entries = list(hpool.map(_hash_lifted_one, lifted_sources))
+        for src, rel, fsha in src_entries:
             bh.update(rel.encode("utf-8") + b"\0" + fsha.encode("utf-8") + b"\0")
-            src_entries.append((src, rel, fsha))
         lifted_bundle_hash = bh.hexdigest()[:16]
         cached_dylib = os.path.join(cache_root, "dylibs", f"libGameLifted.{lifted_bundle_hash}.dylib")
         if os.path.exists(cached_dylib):
@@ -241,7 +334,33 @@ def main():
             lifted_objs.append(obj)
             tasks.append((src, obj, flags, True))
 
-    host_tasks_start = len(tasks)
+    host_objs = []
+    host_cached_count = 0
+    host_cache_dir = os.path.abspath(args.host_cache_dir) if args.host_cache_dir else ""
+    expected_host_cached = set()
+
+    def add_host_task(src, flags, hdr_tag):
+        nonlocal host_cached_count
+        if host_cache_dir:
+            rel = os.path.relpath(src, ROOT).replace("..", "_ext")
+            slug = re.sub(r"[^A-Za-z0-9._-]", "_", rel)
+            kh = hashlib.sha256()
+            kh.update(clang_ver.encode("utf-8") + b"\0")
+            kh.update(hdr_tag.encode("utf-8") + b"\0")
+            for nf in normalize_flags(flags):
+                kh.update(nf.encode("utf-8") + b"\0")
+            kh.update(sha256_file(src).encode("utf-8"))
+            c_obj = os.path.join(host_cache_dir, f"{slug}.{kh.hexdigest()[:16]}.o")
+            expected_host_cached.add(c_obj)
+            host_objs.append(c_obj)
+            if os.path.exists(c_obj):
+                host_cached_count += 1
+            else:
+                tasks.append((src, c_obj, flags, False))
+        else:
+            obj = obj_path_for(obj_root, src)
+            host_objs.append(obj)
+            tasks.append((src, obj, flags, True))
 
     # 2. Shatter C++
     shatter_sources = [
@@ -265,8 +384,9 @@ def main():
         "-I", os.path.join(shatter_dir, "port", "neon"), "-I", os.path.join(shatter_dir, "shim"),
         "-fwrapv", "-ffp-contract=off", "-fno-strict-aliasing",
     ]
+    shatter_hdr = hash_headers_in_dirs([rt_dir, shatter_dir]) if host_cache_dir else ""
     for src in shatter_sources:
-        tasks.append((src, obj_path_for(obj_root, src), shatter_flags, True))
+        add_host_task(src, shatter_flags, shatter_hdr)
 
     # 3. dxbc-spirv (MIT)
     dxbc_sources = [
@@ -290,9 +410,10 @@ def main():
         "-I", dxbc_dir, "-DDXBC_SPV_ENABLE_SM3", "-DDXBC_SPV_ENABLE_SPIRV",
         "-Wno-unused-parameter", "-Wno-missing-field-initializers", "-Wno-c++20-extensions",
     ]
+    dxbc_hdr = hash_headers_in_dirs([dxbc_dir]) if host_cache_dir else ""
     for rel in dxbc_sources:
         src = os.path.join(dxbc_dir, rel)
-        tasks.append((src, obj_path_for(obj_root, src), dxbc_flags, True))
+        add_host_task(src, dxbc_flags, dxbc_hdr)
 
     # 4. SPIRV-Cross (Apache-2.0 / MIT)
     spvc_sources = [
@@ -304,9 +425,10 @@ def main():
         "-I", os.path.join(spvc_dir, "include", "spirv_cross"),
         "-Wno-unused-parameter",
     ]
+    spvc_hdr = hash_headers_in_dirs([spvc_dir]) if host_cache_dir else ""
     for rel in spvc_sources:
         src = os.path.join(spvc_dir, rel)
-        tasks.append((src, obj_path_for(obj_root, src), spvc_flags, True))
+        add_host_task(src, spvc_flags, spvc_hdr)
 
     # 5. Host Runtime + Native Metal Backend
     rt_sources = [
@@ -319,9 +441,10 @@ def main():
         os.path.join(rt_dir, "rt_main.c"), os.path.join(host_dir, "rt_host_macos.c"),
     ]
     rt_flags = c_flags + ["-I", rt_dir, "-DRT_SHATTER=1", "-fwrapv", "-ffp-contract=off", "-fno-strict-aliasing"] + sdl_cflags
+    rt_hdr = hash_headers_in_dirs([rt_dir, host_dir]) if host_cache_dir else ""
     for src in rt_sources:
         flags = rt_flags + (["-Dmain=me_pc_main"] if src.endswith("rt_main.c") else [])
-        tasks.append((src, obj_path_for(obj_root, src), flags, True))
+        add_host_task(src, flags, rt_hdr)
 
     metal_sources = [
         os.path.join(metal_dir, "core", "mtl_d3d9_entry.mm"),
@@ -342,8 +465,9 @@ def main():
         "-I", dxbc_dir,
         "-I", os.path.join(spvc_dir, "include"),
     ] + sdl_cflags
+    metal_hdr = hash_headers_in_dirs([rt_dir, metal_dir, dxbc_dir, spvc_dir]) if host_cache_dir else ""
     for src in metal_sources:
-        tasks.append((src, obj_path_for(obj_root, src), metal_flags, True))
+        add_host_task(src, metal_flags, metal_hdr)
 
     def write_progress(done, total, phase, detail=""):
         if not args.progress_file:
@@ -395,7 +519,10 @@ def main():
     job_note = f"{args_jobs} jobs"
     if args.jobs <= 0 and not os.environ.get("MACMIRROR_JOBS", "").strip() and capped_by_ram and ram_gb is not None:
         job_note += f" [RAM-capped from {os.cpu_count()} for ~{ram_gb:.0f}GB]"
-    print(f"Building RunnerMetal ({total_tasks} to compile, {lifted_cached_count} lifted cached, {job_note})...")
+    cache_parts = [f"{lifted_cached_count} lifted cached"]
+    if host_cached_count:
+        cache_parts.append(f"{host_cached_count} host cached")
+    print(f"Building RunnerMetal ({total_tasks} to compile, {', '.join(cache_parts)}, {job_note})...")
     if lifted_cached_count == 0 and any(os.path.abspath(t[0]).startswith(os.path.abspath(lifted_dir)) for t in tasks):
         print("Note: Cold build compiles large lifted C shards (can take 20-90+ min on Apple Silicon); subsequent updates are cached.")
     write_progress(0, 100, "compiling", f"0/{total_tasks}")
@@ -406,9 +533,16 @@ def main():
             fut_by_idx[idx] = pool.submit(run_task_idx, idx)
         for fut in cf.as_completed(fut_by_idx.values()):
             fut.result()
-    compiled_objs = [fut_by_idx[i].result() for i in range(total_tasks)]
-    host_objs = compiled_objs[host_tasks_start:]
     write_progress(96, 100, "linking", f"{total_tasks}/{total_tasks}")
+
+    if host_cache_dir and expected_host_cached and os.path.isdir(host_cache_dir):
+        for entry in os.listdir(host_cache_dir):
+            full = os.path.join(host_cache_dir, entry)
+            if full not in expected_host_cached and os.path.isfile(full):
+                try:
+                    os.remove(full)
+                except OSError:
+                    pass
 
     if lifted_env_dir and not dylib_cache_hit and os.path.isdir(os.path.dirname(lifted_env_dir)):
         cache_root = os.path.dirname(lifted_env_dir)
@@ -502,8 +636,9 @@ def main():
         res_dir = os.path.join(app_dir, "Contents", "Resources")
         os.makedirs(res_dir, exist_ok=True)
         shutil.copy2(seed_manifest, os.path.join(res_dir, "pso_manifest_v10.bin"))
-    subprocess.run(["codesign", "--force", "--sign", "-", dylib_out], check=True)
-    subprocess.run(["codesign", "--force", "--deep", "--sign", "-", app_dir], check=True)
+    if not args.no_sign:
+        subprocess.run(["codesign", "--force", "--sign", "-", dylib_out], check=True)
+        subprocess.run(["codesign", "--force", "--deep", "--sign", "-", app_dir], check=True)
 
     symlink = os.path.join(out_dir, "RunnerMetal")
     if os.path.lexists(symlink):
