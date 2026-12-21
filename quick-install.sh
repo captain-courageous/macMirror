@@ -22,7 +22,6 @@ BRANCH="${MACMIRROR_BRANCH:-main}"
 
 APP_NAME="Mirror's Edge"
 VOLNAME="Mirror's Edge"
-BUNDLE_ID="com.runnermetal.mirrorsedge"
 DL="$HOME/Downloads"
 SUPPORT_DIR="$HOME/Library/Application Support/Mirror's Edge Native"
 TOOLS_DIR="$SUPPORT_DIR/tools"
@@ -87,29 +86,32 @@ hsize() {
 		if (i == 1) printf "%d %s", b, u[i]; else printf "%.1f %s", b, u[i]
 	}'
 }
-file_bytes() { stat -f%z "$1" 2>/dev/null || echo 0; }
 du_bytes() {
 	local kb
 	kb=$(du -skL "$1" 2>/dev/null | awk 'NR==1 {print $1}')
 	echo $(( ${kb:-0} * 1024 ))
 }
 
-draw_bar() {
-	local glyph=$1 label=$2 cur=$3 total=$4
-	local pct=0 filled=0 bar='' j=0 tdisp='?'
+draw_pct_bar() {
+	local glyph=$1 label=$2 cur=$3 total=$4 suffix=${5:-}
+	local pct=0 filled=0 bar='' j=0
 	if [ "$total" -gt 0 ]; then
 		pct=$((cur * 100 / total))
 		[ "$pct" -gt 100 ] && pct=100
-		tdisp=$(hsize "$total")
 	fi
 	filled=$((pct * BAR_WIDTH / 100))
 	while [ "$j" -lt "$BAR_WIDTH" ]; do
 		if [ "$j" -lt "$filled" ]; then bar="${bar}█"; else bar="${bar}░"; fi
 		j=$((j + 1))
 	done
-	printf '\r  %s %s %s%s%s %3d%%  %s%s / %s%s\033[K' \
-		"$glyph" "$label" "$C1" "$bar" "$RESET" "$pct" \
-		"$DIM" "$(hsize "$cur")" "$tdisp" "$RESET"
+	printf '\r  %s %s %s%s%s %3d%%%s\033[K' \
+		"$glyph" "$label" "$C1" "$bar" "$RESET" "$pct" "${suffix:+  ${DIM}${suffix}${RESET}}"
+}
+
+draw_bar() {
+	local tdisp='?'
+	[ "$4" -gt 0 ] && tdisp="$(hsize "$4")"
+	draw_pct_bar "$1" "$2" "$3" "$4" "$(hsize "$3") / $tdisp"
 }
 
 watch_bytes() {
@@ -167,22 +169,6 @@ run_task() {
 	fi
 	rm -f "$log"
 	return "$rc"
-}
-
-draw_pct_bar() {
-	local glyph=$1 label=$2 cur=$3 total=$4 suffix=${5:-}
-	local pct=0 filled=0 bar='' j=0
-	if [ "$total" -gt 0 ]; then
-		pct=$((cur * 100 / total))
-		[ "$pct" -gt 100 ] && pct=100
-	fi
-	filled=$((pct * BAR_WIDTH / 100))
-	while [ "$j" -lt "$BAR_WIDTH" ]; do
-		if [ "$j" -lt "$filled" ]; then bar="${bar}█"; else bar="${bar}░"; fi
-		j=$((j + 1))
-	done
-	printf '\r  %s %s %s%s%s %3d%%%s\033[K' \
-		"$glyph" "$label" "$C1" "$bar" "$RESET" "$pct" "${suffix:+  ${DIM}${suffix}${RESET}}"
 }
 
 format_elapsed_into() {
@@ -267,15 +253,14 @@ EOF
 # ---------------------------------------------------------------------------
 # Case-insensitive lookup & Mirror's Edge installation validation.
 # ---------------------------------------------------------------------------
-find_ci_dir() {
-	local parent=$1 target_lower=$2 entry base was_nocase=0
+_find_ci() {
+	local kind=$1 parent=$2 target_lower=$3 entry was_nocase=0
 	[ -d "$parent" ] || return 1
 	shopt -q nocasematch && was_nocase=1
 	shopt -s nocasematch
 	for entry in "$parent"/*; do
-		[ -d "$entry" ] || continue
-		base="${entry##*/}"
-		if [[ "$base" == "$target_lower" ]]; then
+		if [ "$kind" = d ]; then [ -d "$entry" ] || continue; else [ -f "$entry" ] || continue; fi
+		if [[ "${entry##*/}" == "$target_lower" ]]; then
 			[ "$was_nocase" -eq 0 ] && shopt -u nocasematch
 			printf '%s\n' "$entry"
 			return 0
@@ -284,50 +269,27 @@ find_ci_dir() {
 	[ "$was_nocase" -eq 0 ] && shopt -u nocasematch
 	return 1
 }
+find_ci_dir()  { _find_ci d "$@"; }
+find_ci_file() { _find_ci f "$@"; }
 
-find_ci_file() {
-	local parent=$1 target_lower=$2 entry base was_nocase=0
-	[ -d "$parent" ] || return 1
-	shopt -q nocasematch && was_nocase=1
-	shopt -s nocasematch
-	for entry in "$parent"/*; do
-		[ -f "$entry" ] || continue
-		base="${entry##*/}"
-		if [[ "$base" == "$target_lower" ]]; then
-			[ "$was_nocase" -eq 0 ] && shopt -u nocasematch
-			printf '%s\n' "$entry"
-			return 0
-		fi
-	done
-	[ "$was_nocase" -eq 0 ] && shopt -u nocasematch
-	return 1
-}
+cp_cow() { cp -c -R "$1" "$2" 2>/dev/null || cp -R "$1" "$2"; }
 
 ensure_physx_dlls() {
-	local bin=$1 mode=${2:-copy} bak plocal pload
+	local bin=$1 mode=${2:-copy} src plocal
 	[ -d "$bin" ] || return 0
+	_place_dll() {
+		if [ "$mode" = "symlink" ]; then ln -sfn "$1" "$2"
+		else cp -c "$1" "$2" 2>/dev/null || cp "$1" "$2" || true; fi
+	}
 	if ! find_ci_file "$bin" "physxcore.dll" >/dev/null 2>&1; then
-		bak="$(find_ci_file "$bin" "physxcore.bak" || true)"
-		if [ -n "$bak" ]; then
-			if [ "$mode" = "symlink" ]; then
-				ln -sfn "$bak" "$bin/PhysXCore.dll"
-			else
-				cp -c "$bak" "$bin/PhysXCore.dll" 2>/dev/null || cp "$bak" "$bin/PhysXCore.dll" || true
-			fi
-		fi
+		src="$(find_ci_file "$bin" "physxcore.bak" || true)"
+		[ -n "$src" ] && _place_dll "$src" "$bin/PhysXCore.dll"
 	fi
 	if ! find_ci_file "$bin" "physxloader.dll" >/dev/null 2>&1; then
 		plocal="$(find_ci_dir "$bin" "physxlocal" || true)"
-		if [ -n "$plocal" ]; then
-			pload="$(find_ci_file "$plocal" "physxloader.dll" || true)"
-			if [ -n "$pload" ]; then
-				if [ "$mode" = "symlink" ]; then
-					ln -sfn "$pload" "$bin/PhysXLoader.dll"
-				else
-					cp -c "$pload" "$bin/PhysXLoader.dll" 2>/dev/null || cp "$pload" "$bin/PhysXLoader.dll" || true
-				fi
-			fi
-		fi
+		src=""
+		[ -n "$plocal" ] && src="$(find_ci_file "$plocal" "physxloader.dll" || true)"
+		[ -n "$src" ] && _place_dll "$src" "$bin/PhysXLoader.dll"
 	fi
 }
 
@@ -25738,18 +25700,16 @@ if [ -n "$LOCAL_SRC" ]; then
 			[ -d "$LOCAL_SRC/$d" ] || continue
 			mkdir -p "$SRC_WORK/$d"
 			if [ "$d" = "src" ]; then
-				[ -d "$LOCAL_SRC/src/d3d9_metal" ] && { cp -c -R "$LOCAL_SRC/src/d3d9_metal" "$SRC_WORK/src/" 2>/dev/null || cp -R "$LOCAL_SRC/src/d3d9_metal" "$SRC_WORK/src/"; }
-				[ -d "$LOCAL_SRC/src/host_macos" ] && { cp -c -R "$LOCAL_SRC/src/host_macos" "$SRC_WORK/src/" 2>/dev/null || cp -R "$LOCAL_SRC/src/host_macos" "$SRC_WORK/src/"; }
-				if [ -f "$LOCAL_SRC/src/lifted/lifted_sources.cmake" ]; then
-					cp -c -R "$LOCAL_SRC/src/lifted" "$SRC_WORK/src/lifted" 2>/dev/null || cp -R "$LOCAL_SRC/src/lifted" "$SRC_WORK/src/lifted"
-				fi
+				[ -d "$LOCAL_SRC/src/d3d9_metal" ] && cp_cow "$LOCAL_SRC/src/d3d9_metal" "$SRC_WORK/src/"
+				[ -d "$LOCAL_SRC/src/host_macos" ] && cp_cow "$LOCAL_SRC/src/host_macos" "$SRC_WORK/src/"
+				[ -f "$LOCAL_SRC/src/lifted/lifted_sources.cmake" ] && cp_cow "$LOCAL_SRC/src/lifted" "$SRC_WORK/src/lifted"
 			else
-				cp -c -R "$LOCAL_SRC/$d"/. "$SRC_WORK/$d/" 2>/dev/null || cp -R "$LOCAL_SRC/$d"/. "$SRC_WORK/$d/"
+				cp_cow "$LOCAL_SRC/$d/." "$SRC_WORK/$d/"
 			fi
 		done
 		if [ -d "$LOCAL_SRC/work/pc-deps/rebased" ] && [ -f "$LOCAL_SRC/work/pc-deps/msvcr80.dll" ] && [ -f "$LOCAL_SRC/work/pc-deps/msvcp80.dll" ]; then
 			mkdir -p "$SRC_WORK/work"
-			cp -c -R "$LOCAL_SRC/work/pc-deps" "$SRC_WORK/work/pc-deps" 2>/dev/null || cp -R "$LOCAL_SRC/work/pc-deps" "$SRC_WORK/work/pc-deps"
+			cp_cow "$LOCAL_SRC/work/pc-deps" "$SRC_WORK/work/pc-deps"
 		fi
 		ok "Copied clean source from $LOCAL_SRC"
 	fi
@@ -25958,8 +25918,8 @@ if [ ! -f "$SRC_WORK/src/lifted/lifted_sources.cmake" ] && [ -n "$LIFTED_CACHE_E
 	&& [ -f "$LIFTED_CACHE_ENTRY/pc-deps/msvcp80.dll" ]; then
 	mkdir -p "$SRC_WORK/src" "$SRC_WORK/work"
 	rm -rf "$SRC_WORK/src/lifted" "$SRC_WORK/work/pc-deps"
-	(cp -c -R "$LIFTED_CACHE_ENTRY/lifted" "$SRC_WORK/src/lifted" 2>/dev/null || cp -R "$LIFTED_CACHE_ENTRY/lifted" "$SRC_WORK/src/lifted") \
-		&& (cp -c -R "$LIFTED_CACHE_ENTRY/pc-deps" "$SRC_WORK/work/pc-deps" 2>/dev/null || cp -R "$LIFTED_CACHE_ENTRY/pc-deps" "$SRC_WORK/work/pc-deps") \
+	cp_cow "$LIFTED_CACHE_ENTRY/lifted" "$SRC_WORK/src/lifted" \
+		&& cp_cow "$LIFTED_CACHE_ENTRY/pc-deps" "$SRC_WORK/work/pc-deps" \
 		&& ok "Restored cached lifted C modules (skipping x86 lifting)"
 fi
 
@@ -25976,8 +25936,8 @@ if [ ! -f "$SRC_WORK/src/lifted/lifted_sources.cmake" ]; then
 		stage_cache="$SAVE_ENTRY.tmp.$$"
 		rm -rf "$stage_cache"
 		mkdir -p "$stage_cache" "$CACHE_DIR/lifted"
-		if (cp -c -R "$SRC_WORK/src/lifted" "$stage_cache/lifted" 2>/dev/null || cp -R "$SRC_WORK/src/lifted" "$stage_cache/lifted") \
-			&& (cp -c -R "$SRC_WORK/work/pc-deps" "$stage_cache/pc-deps" 2>/dev/null || cp -R "$SRC_WORK/work/pc-deps" "$stage_cache/pc-deps"); then
+		if cp_cow "$SRC_WORK/src/lifted" "$stage_cache/lifted" \
+			&& cp_cow "$SRC_WORK/work/pc-deps" "$stage_cache/pc-deps"; then
 			for old_c in "$CACHE_DIR/lifted"/*; do
 				[ -e "$old_c" ] || [ -L "$old_c" ] || continue
 				[ "$old_c" = "$stage_cache" ] || rm -rf "$old_c" 2>/dev/null || true
@@ -26006,17 +25966,14 @@ if [ ! -d "$CACHE_DIR/lifted-objs/dylibs" ] && [ -f "$SRC_WORK/src/lifted/lifted
 fi
 build_direct_clang() {
 	local -a extra_args=()
-	if grep -q -- '--no-sign' "$SRC_WORK/tools/build_macos.py" 2>/dev/null; then
-		extra_args+=(--no-sign)
-	fi
-	if grep -q -- '--host-cache-dir' "$SRC_WORK/tools/build_macos.py" 2>/dev/null; then
-		extra_args+=(--host-cache-dir "$CACHE_DIR/host-objs")
-	fi
 	if [ "$SDL3_MODE" = "framework" ]; then
-		python3 "$SRC_WORK/tools/build_macos.py" --out-dir "$SRC_WORK/build" --sdl-framework-dir "$TOOLS_DIR" --lifted-cache-dir "$CACHE_DIR/lifted-objs" --progress-file "$BUILD_PROGRESS_FILE" "${extra_args[@]}" ${BUILD_JOBS:+--jobs "$BUILD_JOBS"}
+		extra_args+=(--sdl-framework-dir "$TOOLS_DIR")
 	else
-		python3 "$SRC_WORK/tools/build_macos.py" --out-dir "$SRC_WORK/build" --sdl-include "$SDL3_INC" --sdl-lib "$SDL3_DYLIB" --lifted-cache-dir "$CACHE_DIR/lifted-objs" --progress-file "$BUILD_PROGRESS_FILE" "${extra_args[@]}" ${BUILD_JOBS:+--jobs "$BUILD_JOBS"}
+		extra_args+=(--sdl-include "$SDL3_INC" --sdl-lib "$SDL3_DYLIB")
 	fi
+	grep -q -- '--no-sign' "$SRC_WORK/tools/build_macos.py" 2>/dev/null && extra_args+=(--no-sign)
+	grep -q -- '--host-cache-dir' "$SRC_WORK/tools/build_macos.py" 2>/dev/null && extra_args+=(--host-cache-dir "$CACHE_DIR/host-objs")
+	python3 "$SRC_WORK/tools/build_macos.py" --out-dir "$SRC_WORK/build" --lifted-cache-dir "$CACHE_DIR/lifted-objs" --progress-file "$BUILD_PROGRESS_FILE" "${extra_args[@]}" ${BUILD_JOBS:+--jobs "$BUILD_JOBS"}
 }
 watch_build_progress "Building RunnerMetal" "$BUILD_PROGRESS_FILE" build_direct_clang \
 	|| die "Clang build of RunnerMetal failed"
@@ -26033,7 +25990,7 @@ APP="$TMP/$APP_NAME.app"
 GDATA="$APP/Contents/Resources/GameData"
 DEPS_OUT="$APP/Contents/Resources/pc-deps"
 LIC_OUT="$APP/Contents/Resources/Licenses"
-cp -c -R "$BUILT_APP" "$APP" 2>/dev/null || cp -R "$BUILT_APP" "$APP"
+cp_cow "$BUILT_APP" "$APP"
 
 mkdir -p "$APP/Contents/Frameworks" "$GDATA" "$DEPS_OUT" "$LIC_OUT"
 chmod +w "$APP/Contents/MacOS/RunnerMetal"
@@ -26066,19 +26023,16 @@ SRC_ENG="$(find_ci_dir "$ASSET_SRC" "engine")"
 SRC_TD="$(find_ci_dir "$ASSET_SRC" "tdgame")"
 
 bake_game_data() {
-	copy_deref "$SRC_BIN" "$GDATA/Binaries"
-	copy_deref "$SRC_ENG" "$GDATA/Engine"
-	copy_deref "$SRC_TD" "$GDATA/TdGame"
-	cp -L "$SRC_WORK/work/pc-deps/msvcr80.dll" "$DEPS_OUT/msvcr80.dll"
-	cp -L "$SRC_WORK/work/pc-deps/msvcp80.dll" "$DEPS_OUT/msvcp80.dll"
-	copy_deref "$SRC_WORK/work/pc-deps/rebased" "$DEPS_OUT/rebased"
-	ensure_physx_dlls "$GDATA/Binaries"
-}
-
-clone_existing_game_data() {
-	cp -c -R -L "$SRC_BIN" "$GDATA/Binaries" 2>/dev/null || return 1
-	cp -c -R -L "$SRC_ENG" "$GDATA/Engine" 2>/dev/null || return 1
-	cp -c -R -L "$SRC_TD" "$GDATA/TdGame" 2>/dev/null || return 1
+	local cow_only=${1:-no}
+	if [ "$cow_only" = yes ]; then
+		cp -c -R -L "$SRC_BIN" "$GDATA/Binaries" 2>/dev/null || return 1
+		cp -c -R -L "$SRC_ENG" "$GDATA/Engine" 2>/dev/null || return 1
+		cp -c -R -L "$SRC_TD" "$GDATA/TdGame" 2>/dev/null || return 1
+	else
+		copy_deref "$SRC_BIN" "$GDATA/Binaries"
+		copy_deref "$SRC_ENG" "$GDATA/Engine"
+		copy_deref "$SRC_TD" "$GDATA/TdGame"
+	fi
 	cp -L "$SRC_WORK/work/pc-deps/msvcr80.dll" "$DEPS_OUT/msvcr80.dll"
 	cp -L "$SRC_WORK/work/pc-deps/msvcp80.dll" "$DEPS_OUT/msvcp80.dll"
 	copy_deref "$SRC_WORK/work/pc-deps/rebased" "$DEPS_OUT/rebased"
@@ -26088,7 +26042,7 @@ clone_existing_game_data() {
 FAST_CLONED=no
 if [ -n "$EXISTING_APP" ] && [ -z "$GAME_ARG" ] && [ "$ASSET_SRC" = "$EXISTING_APP/Contents/Resources/GameData" ] \
 	&& [ "$(stat -f%d "$ASSET_SRC" 2>/dev/null || echo a)" = "$(stat -f%d "$GDATA" 2>/dev/null || echo b)" ]; then
-	if run_task "Cloning existing game assets (APFS copy-on-write)" clone_existing_game_data; then
+	if run_task "Cloning existing game assets (APFS copy-on-write)" bake_game_data yes; then
 		FAST_CLONED=yes
 	else
 		rm -rf "$GDATA/Binaries" "$GDATA/Engine" "$GDATA/TdGame"
@@ -26262,22 +26216,19 @@ PY
 shasum -a 256 "$APP/Contents/MacOS/RunnerMetal" | awk '{print $1}' > "$APP/Contents/Resources/version.sha"
 
 sign_bundle() {
+	local fw
 	xattr -d com.apple.quarantine "$APP" 2>/dev/null || true
 	xattr -cr "$APP/Contents/MacOS" "$APP/Contents/Frameworks" "$APP/Contents/Info.plist" 2>/dev/null || true
-	if [ -f "$APP/Contents/Frameworks/libSDL3.0.dylib" ]; then
-		codesign --force --sign - "$APP/Contents/Frameworks/libSDL3.0.dylib" >/dev/null 2>&1 || return 1
-	fi
-	if [ -f "$APP/Contents/Frameworks/libGameLifted.dylib" ]; then
-		codesign --force --sign - "$APP/Contents/Frameworks/libGameLifted.dylib" >/dev/null 2>&1 || return 1
-	fi
+	for fw in libSDL3.0.dylib libGameLifted.dylib; do
+		[ -f "$APP/Contents/Frameworks/$fw" ] || continue
+		codesign --force --sign - "$APP/Contents/Frameworks/$fw" >/dev/null 2>&1 || return 1
+	done
 	codesign --force --sign - "$APP" >/dev/null 2>&1 || return 1
 	codesign --verify "$APP/Contents/MacOS/RunnerMetal" >/dev/null 2>&1 || return 1
-	if [ -f "$APP/Contents/Frameworks/libGameLifted.dylib" ]; then
-		codesign --verify "$APP/Contents/Frameworks/libGameLifted.dylib" >/dev/null 2>&1 || return 1
-	fi
-	if [ -f "$APP/Contents/Frameworks/libSDL3.0.dylib" ]; then
-		codesign --verify "$APP/Contents/Frameworks/libSDL3.0.dylib" >/dev/null 2>&1 || return 1
-	fi
+	for fw in libSDL3.0.dylib libGameLifted.dylib; do
+		[ -f "$APP/Contents/Frameworks/$fw" ] || continue
+		codesign --verify "$APP/Contents/Frameworks/$fw" >/dev/null 2>&1 || return 1
+	done
 }
 run_task "Ad-hoc signing app bundle" sign_bundle || die "codesign failed"
 
